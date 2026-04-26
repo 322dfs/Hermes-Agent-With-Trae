@@ -245,8 +245,8 @@ docker-compose up -d
 
 ## 联系方式
 
-- **项目主页**：https://github.com/yourusername/hermes-agent
-- **问题反馈**：https://github.com/yourusername/hermes-agent/issues
+- **项目主页**：https://github.com/322dfs/Hermes-Agent-Trae-build
+- **问题反馈**：https://github.com/322dfs/Hermes-Agent-Trae-build/issues
 
 ---
 
