@@ -137,6 +137,7 @@ class HermesAgent:
 
     def execute_command(self, command):
         try:
+            cwd = str(self.workspace)
             if os.name == 'nt':
                 result = subprocess.run(
                     command,
@@ -145,7 +146,8 @@ class HermesAgent:
                     text=True,
                     timeout=30,
                     encoding='utf-8',
-                    errors='replace'
+                    errors='replace',
+                    cwd=cwd
                 )
             else:
                 result = subprocess.run(
@@ -153,7 +155,8 @@ class HermesAgent:
                     shell=True,
                     capture_output=True,
                     text=True,
-                    timeout=30
+                    timeout=30,
+                    cwd=cwd
                 )
 
             output = []
@@ -179,63 +182,286 @@ WORKSPACE: """ + str(self.workspace) + """
 
 You must create the necessary files and directories to complete this task.
 
-IMPORTANT: Return ONLY a JSON object with no other text. Format:
+IMPORTANT: You MUST respond with actions in one of these formats:
+
+Format 1 - JSON (preferred):
 {"actions":[{"type":"create_file","file_path":"path/to/file","content":"file content"},{"type":"execute_command","command":"command to run"}],"summary":"what was done"}
 
-Start immediately with the actions. Return ONLY JSON, no explanations."""
-        # Send the prompt to the model
+Format 2 - XML tags:
+<create_file><file_path>path/to/file</file_path><content>file content</content></create_file>
+<execute_command><command>command to run</command></execute_command>
+
+CRITICAL: You MUST include a create_file action for every file that needs to be created. Do NOT assume files are already created.
+Start immediately with the actions."""
+        saved_messages = self.messages[:]
+        self.messages = []
         response = self.chat(prompt)
+        self.messages = saved_messages
         print(f"\nHermes: {response}\n")
-        
-        # Try to parse and execute the actions from the response
+
         try:
-            # Extract JSON from the response
             import json
-            # Find JSON in the response
             import re
+
             json_match = re.search(r'\{[\s\S]*\}', response)
             if json_match:
-                json_str = json_match.group(0)
-                data = json.loads(json_str)
-                
-                if 'actions' in data:
-                    print("[INFO] Executing actions...")
-                    for action in data['actions']:
-                        action_type = action.get('type')
-                        print(f"[INFO] Executing: {action_type}")
-                        
-                        if action_type == 'create_file':
-                            file_path = action.get('file_path')
-                            content = action.get('content', '')
-                            if file_path:
-                                result = self.create_file(file_path, content)
-                                print(f"[RESULT] {result}")
-                        elif action_type == 'execute_command':
-                            command = action.get('command')
-                            if command:
-                                result = self.execute_command(command)
-                                print(f"[RESULT] {result}")
-                        elif action_type == 'read_file':
-                            file_path = action.get('file_path')
-                            if file_path:
-                                result = self.read_file(file_path)
-                                print(f"[RESULT] {result}")
-                        elif action_type == 'list_directory':
-                            dir_path = action.get('dir_path')
-                            if dir_path:
-                                result = self.list_directory(dir_path)
-                                print(f"[RESULT] {result}")
-                    
-                    if 'summary' in data:
-                        print(f"[SUMMARY] {data['summary']}")
-                else:
-                    print("[ERROR] No actions found in response")
+                try:
+                    json_str = json_match.group(0)
+                    data = json.loads(json_str)
+
+                    if 'actions' in data:
+                        print("[INFO] Executing actions from JSON...")
+                        for action in data['actions']:
+                            action_type = action.get('type')
+                            print(f"[INFO] Executing: {action_type}")
+
+                            if action_type == 'create_file':
+                                file_path = action.get('file_path')
+                                content = action.get('content', '')
+                                if file_path:
+                                    if not os.path.isabs(file_path):
+                                        file_path = str(self.workspace / file_path)
+                                    result = self.create_file(file_path, content)
+                                    print(f"[RESULT] {result}")
+                            elif action_type == 'execute_command':
+                                command = action.get('command')
+                                if command:
+                                    result = self.execute_command(command)
+                                    print(f"[RESULT] {result}")
+                            elif action_type == 'read_file':
+                                file_path = action.get('file_path')
+                                if file_path:
+                                    result = self.read_file(file_path)
+                                    print(f"[RESULT] {result}")
+                            elif action_type == 'list_directory':
+                                dir_path = action.get('dir_path')
+                                if dir_path:
+                                    result = self.list_directory(dir_path)
+                                    print(f"[RESULT] {result}")
+
+                        if 'summary' in data:
+                            print(f"[SUMMARY] {data['summary']}")
+                    else:
+                        print("[WARN] JSON found but no 'actions' key, trying XML parsing...")
+                        self._parse_xml_response(response)
+                except json.JSONDecodeError:
+                    print("[WARN] Invalid JSON format, trying XML parsing...")
+                    self._parse_xml_response(response)
             else:
-                print("[ERROR] No JSON found in response")
+                has_xml = '<create_file>' in response or '<execute_command>' in response or '<read_file>' in response
+                has_tool = '```tool' in response
+                if has_xml:
+                    print("[INFO] Found XML format, parsing...")
+                    self._parse_xml_response(response)
+                elif has_tool:
+                    print("[INFO] Found tool format, parsing...")
+                    self._parse_tool_response(response)
+                else:
+                    print("[INFO] No structured format found, trying natural language parsing...")
+                    self._parse_natural_language_response(response)
         except Exception as e:
             print(f"[ERROR] Failed to parse response: {e}")
-        
+            import traceback
+            traceback.print_exc()
+            has_xml = '<create_file>' in response or '<execute_command>' in response
+            if has_xml:
+                print("[INFO] Retrying with XML parsing...")
+                try:
+                    self._parse_xml_response(response)
+                except Exception as e2:
+                    print(f"[ERROR] XML parsing also failed: {e2}")
+
         return response
+
+    def _parse_xml_response(self, response):
+        """Parse XML tool calls from response and execute actions"""
+        import re
+
+        executed = False
+
+        create_file_tags = re.findall(r'<create_file>([\s\S]*?)</create_file>', response)
+        for tag_content in create_file_tags:
+            file_path_match = re.search(r'<file_path>(.+?)</file_path>', tag_content)
+            content_match = re.search(r'<content>([\s\S]*?)</content>', tag_content)
+            if file_path_match and content_match:
+                file_path = file_path_match.group(1).strip()
+                content = content_match.group(1).strip()
+                if not os.path.isabs(file_path):
+                    file_path = str(self.workspace / file_path)
+                print(f"[INFO] Executing: create_file -> {file_path}")
+                result = self.create_file(file_path, content)
+                print(f"[RESULT] {result}")
+                executed = True
+            else:
+                print(f"[WARN] create_file tag missing file_path or content")
+
+        execute_command_tags = re.findall(r'<execute_command>([\s\S]*?)</execute_command>', response)
+        for tag_content in execute_command_tags:
+            command_match = re.search(r'<command>(.+?)</command>', tag_content)
+            if command_match:
+                command = command_match.group(1).strip()
+                print(f"[INFO] Executing: execute_command -> {command}")
+                result = self.execute_command(command)
+                print(f"[RESULT] {result}")
+                executed = True
+            else:
+                print(f"[WARN] execute_command tag missing command")
+
+        read_file_tags = re.findall(r'<read_file>([\s\S]*?)</read_file>', response)
+        for tag_content in read_file_tags:
+            file_path_match = re.search(r'<file_path>(.+?)</file_path>', tag_content)
+            if file_path_match:
+                file_path = file_path_match.group(1).strip()
+                print(f"[INFO] Executing: read_file -> {file_path}")
+                result = self.read_file(file_path)
+                print(f"[RESULT] {result}")
+                executed = True
+
+        list_directory_tags = re.findall(r'<list_directory>([\s\S]*?)</list_directory>', response)
+        for tag_content in list_directory_tags:
+            dir_path_match = re.search(r'<dir_path>(.+?)</dir_path>', tag_content)
+            if dir_path_match:
+                dir_path = dir_path_match.group(1).strip()
+                print(f"[INFO] Executing: list_directory -> {dir_path}")
+                result = self.list_directory(dir_path)
+                print(f"[RESULT] {result}")
+                executed = True
+
+        if not executed:
+            print("[WARN] XML format detected but no actionable tags found")
+            print(f"[DEBUG] Response preview: {response[:300]}")
+
+    def _parse_tool_response(self, response):
+        """Parse tool format responses and execute actions"""
+        import re
+        
+        print("[DEBUG] Parsing tool format response...")
+        print(f"[DEBUG] Response length: {len(response)}")
+        
+        # Extract tool calls from ```tool format with more flexible matching
+        # Match any code block that contains tool calls
+        tool_matches = re.findall(r'```\s*tool\s*[\s\S]*?```', response)
+        
+        print(f"[DEBUG] Found {len(tool_matches)} tool blocks")
+        
+        if tool_matches:
+            print("[INFO] Executing actions from tool format...")
+            for i, tool_block in enumerate(tool_matches):
+                print(f"[DEBUG] Tool block {i+1}: {tool_block[:100]}...")
+                # Remove tool block markers
+                tool_content = tool_block.replace('```tool', '').replace('```', '').strip()
+                tool_content = tool_content.replace('```\ntool', '').strip()
+                
+                # Extract tool name and parameters
+                lines = tool_content.strip().split('\n')
+                print(f"[DEBUG] Extracted lines: {lines}")
+                
+                if lines:
+                    # First line is tool name
+                    tool_name = lines[0].strip()
+                    print(f"[INFO] Executing: {tool_name}")
+                    
+                    # Extract parameters
+                    params = {}
+                    for line in lines[1:]:
+                        line = line.strip()
+                        if ':' in line:
+                            key, value = line.split(':', 1)
+                            params[key.strip()] = value.strip()
+                    
+                    print(f"[DEBUG] Extracted params: {params}")
+                    
+                    if tool_name == 'execute_command':
+                        command = params.get('command')
+                        if command:
+                            result = self.execute_command(command)
+                            print(f"[RESULT] {result}")
+                    elif tool_name == 'create_file':
+                        file_path = params.get('file_path')
+                        content = params.get('content', '')
+                        if file_path:
+                            # Convert to absolute path if needed
+                            if not os.path.isabs(file_path):
+                                file_path = str(self.workspace / file_path)
+                            print(f"[DEBUG] Creating file: {file_path}")
+                            result = self.create_file(file_path, content)
+                            print(f"[RESULT] {result}")
+                    elif tool_name == 'read_file':
+                        file_path = params.get('file_path')
+                        if file_path:
+                            result = self.read_file(file_path)
+                            print(f"[RESULT] {result}")
+                    elif tool_name == 'list_directory':
+                        dir_path = params.get('dir_path')
+                        if dir_path:
+                            result = self.list_directory(dir_path)
+                            print(f"[RESULT] {result}")
+        else:
+            print("[ERROR] No tool calls found in tool format response")
+            # Try alternative pattern matching
+            print("[DEBUG] Trying alternative pattern matching...")
+            # Look for any code blocks with tool-like content
+            all_code_blocks = re.findall(r'```[\s\S]*?```', response)
+            print(f"[DEBUG] Found {len(all_code_blocks)} total code blocks")
+            for i, block in enumerate(all_code_blocks):
+                print(f"[DEBUG] Code block {i+1}: {block[:100]}...")
+    
+    def _parse_natural_language_response(self, response):
+        """Parse natural language response and execute actions"""
+        import re
+        
+        # Try to extract file creation information from task description first
+        import os
+        task_file = "D:\HermesAgent\workspace\current_task.md"
+        if os.path.exists(task_file):
+            with open(task_file, 'r', encoding='utf-8') as f:
+                task_content = f.read()
+            
+            # Extract file name from task description
+            file_name_match = re.search(r'创建一个名为 `(.+?)` 的文件', task_content)
+            if file_name_match:
+                file_name = file_name_match.group(1).strip()
+                
+                # Extract Python code from response
+                content_matches = re.findall(r'```python[\s\S]*?```', response)
+                if content_matches:
+                    content = content_matches[0].replace('```python', '').replace('```', '').strip()
+                    
+                    # Convert to absolute path
+                    file_path = str(self.workspace / file_name)
+                    
+                    print(f"[INFO] Creating file from task description: {file_path}")
+                    result = self.create_file(file_path, content)
+                    print(f"[RESULT] {result}")
+                    return
+        
+        # Fallback: try to extract from natural language
+        file_matches = re.findall(r'```python[\s\S]*?#\s*(.+?)\s*[\s\S]*?```', response)
+        content_matches = re.findall(r'```python[\s\S]*?```', response)
+        
+        if file_matches and content_matches:
+            for file_name, content_block in zip(file_matches, content_matches):
+                # Extract file path
+                file_path = file_name.strip()
+                # Extract content (remove markdown code block)
+                content = content_block.replace('```python', '').replace('```', '').strip()
+                
+                # Convert to absolute path
+                if not os.path.isabs(file_path):
+                    file_path = str(self.workspace / file_path)
+                
+                print(f"[INFO] Creating file from natural language: {file_path}")
+                result = self.create_file(file_path, content)
+                print(f"[RESULT] {result}")
+        
+        # Extract command execution
+        command_matches = re.findall(r'\`\`\`\s*(.+?)\s*\`\`\`', response)
+        if command_matches:
+            for command in command_matches:
+                if command.strip() and not command.strip().startswith('#'):
+                    print(f"[INFO] Executing command from natural language: {command}")
+                    result = self.execute_command(command)
+                    print(f"[RESULT] {result}")
 
     def chat(self, message):
         self.messages.append({"role": "user", "content": message})
@@ -438,7 +664,9 @@ Working directory: {self.workspace}"""
                             print("="*60)
                             print(task_content)
                             print("="*60)
-                            user_input = f"Please complete the following task. Work in {self.workspace}:\n\n{task_content}"
+                            print("Thinking...")
+                            self.execute_task(task_content)
+                            continue
                         else:
                             print(f"[ERROR] Task file not found: {self.task_file}")
                             continue

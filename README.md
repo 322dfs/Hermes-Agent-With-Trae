@@ -41,8 +41,8 @@ Hermes Agent 是一个功能强大的智能AI助手框架，支持多种大模�
 
 1. **克隆项目**
    ```bash
-   git clone https://github.com/yourusername/hermes-agent.git
-   cd hermes-agent
+   git clone https://github.com/322dfs/Hermes-Agent-With-Trae.git
+   cd Hermes-Agent-With-Trae
    ```
 
 2. **安装依赖**
@@ -245,8 +245,8 @@ docker-compose up -d
 
 ## 联系方式
 
-- **项目主页**：https://github.com/322dfs/Hermes-Agent-Trae-build
-- **问题反馈**：https://github.com/322dfs/Hermes-Agent-Trae-build/issues
+- **项目主页**：https://github.com/322dfs/Hermes-Agent-With-Trae
+- **问题反馈**：https://github.com/322dfs/Hermes-Agent-With-Trae/issues
 
 ---
 
